@@ -41,7 +41,8 @@ CHUNK_SECONDS = 0.1
 CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_SECONDS)
 CHUNK_BYTES = CHUNK_SAMPLES * SAMPLE_WIDTH
 
-LOCKFILE = Path(os.environ.get("VOICE_TERMINAL_LOCKFILE", "/tmp/voice-terminal.recording"))
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "voice-terminal"
+LOCKFILE = Path(os.environ.get("VOICE_TERMINAL_LOCKFILE", str(CACHE_DIR / "recording.pid")))
 GROQ_KEY_FILE = Path.home() / ".config" / "termivoice" / "groq_key"
 GROQ_API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL = os.environ.get("VOICE_TERMINAL_GROQ_MODEL", "whisper-large-v3")
@@ -500,6 +501,7 @@ def refresh_tmux_status() -> None:
 def set_recording_lock(active: bool) -> None:
     try:
         if active:
+            LOCKFILE.parent.mkdir(parents=True, exist_ok=True)
             LOCKFILE.write_text(str(os.getpid()), encoding="utf-8")
         else:
             LOCKFILE.unlink(missing_ok=True)

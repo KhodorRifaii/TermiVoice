@@ -34,7 +34,8 @@ private let contextualTechTerms: [String] = [
 
 private func debugLog(_ msg: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
-    let url = URL(fileURLWithPath: "/tmp/termivoice-debug.log")
+    let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+    let url = logDir.appendingPathComponent("termivoice.log")
     if let data = line.data(using: .utf8) {
         if FileManager.default.fileExists(atPath: url.path),
            let fh = try? FileHandle(forWritingTo: url) {
@@ -42,7 +43,7 @@ private func debugLog(_ msg: String) {
             fh.write(data)
             try? fh.close()
         } else {
-            try? data.write(to: url)
+            try? data.write(to: url, options: .atomic)
         }
     }
 }
