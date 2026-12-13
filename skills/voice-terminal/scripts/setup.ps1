@@ -45,11 +45,14 @@ if ($hasKey) {
     Write-Host "✗ Groq key:    missing" -ForegroundColor Yellow
     if (-not $Check) {
         Write-Host "  Get a free API key at: https://console.groq.com/keys" -ForegroundColor Cyan
-        $key = Read-Host "  Paste your GROQ_API_KEY (or press Enter to skip)"
-        if ($key -and $key.Trim().Length -gt 0) {
+        $secKey = Read-Host "  Paste your GROQ_API_KEY (masked, or press Enter to skip)" -AsSecureString
+        $key = [System.Net.NetworkCredential]::new("", $secKey).Password.Trim()
+        if ($key.Length -gt 0) {
             New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-            Set-Content -Path $KeyFile -Value $key.Trim() -NoNewline
-            Write-Host "✓ Groq key:    saved to $KeyFile" -ForegroundColor Green
+            Set-Content -Path $KeyFile -Value $key -NoNewline
+            $key = $null
+            icacls "$KeyFile" /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
+            Write-Host "✓ Groq key:    saved to $KeyFile (restricted to current user)" -ForegroundColor Green
         } else {
             Write-Host "  → Set `$env:GROQ_API_KEY later or re-run setup.ps1."
             $Missing = 1
