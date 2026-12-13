@@ -114,10 +114,17 @@ final class VoiceBarModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         if let tmux = findTmux(), let target = findTargetPane(tmux: tmux) {
-            runCommand(tmux, args: ["send-keys", "-t", target, "-l", "--", trimmed])
-            runCommand(tmux, args: ["send-keys", "-t", target, "Enter"])
             text = ""
-            statusNote = "Sent to terminal ✓"
+            statusNote = "Sending…"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                let rc1 = Self.runCommandSync(tmux, args: ["send-keys", "-t", target, "-l", "--", trimmed])
+                Thread.sleep(forTimeInterval: 0.45)
+                let rc2 = Self.runCommandSync(tmux, args: ["send-keys", "-t", target, "Enter"])
+                DispatchQueue.main.async {
+                    self.statusNote = (rc1 == 0 && rc2 == 0) ? "Sent to terminal ✓" : "Send failed (tmux)"
+                }
+            }
         } else {
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -137,17 +144,21 @@ final class VoiceBarModel: ObservableObject {
     }
 
     private func findTargetPane(tmux: String) -> String? {
-        // Prefer active attached tmux pane; fall back to jarvis-agy:0 or jarvis:0
-        if let out = runCommandOutput(tmux, args: ["list-panes", "-a", "-F", "#{session_attached} #{pane_active} #{pane_id}"]) {
+        // Prefer active visible pane in an attached tmux session
+        if let out = Self.runCommandOutputSync(
+            tmux,
+            args: ["list-panes", "-a", "-F", "#{session_attached} #{window_active} #{pane_active} #{pane_id}"]
+        ) {
             for line in out.split(separator: "\n") {
                 let parts = line.split(separator: " ")
-                if parts.count == 3, parts[0] == "1", parts[1] == "1" {
-                    return String(parts[2])
+                if parts.count == 4, parts[0] == "1", parts[1] == "1", parts[2] == "1" {
+                    return String(parts[3])
                 }
             }
         }
         for fallback in ["jarvis-agy:0", "jarvis:0"] {
-            if runCommand(tmux, args: ["has-session", "-t", fallback.split(separator: ":").first.map(String.init) ?? fallback]) == 0 {
+            let sess = fallback.split(separator: ":").first.map(String.init) ?? fallback
+            if Self.runCommandSync(tmux, args: ["has-session", "-t", sess]) == 0 {
                 return fallback
             }
         }
@@ -155,7 +166,7 @@ final class VoiceBarModel: ObservableObject {
     }
 
     @discardableResult
-    private func runCommand(_ path: String, args: [String]) -> Int32 {
+    private nonisolated static func runCommandSync(_ path: String, args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
@@ -170,7 +181,7 @@ final class VoiceBarModel: ObservableObject {
         }
     }
 
-    private func runCommandOutput(_ path: String, args: [String]) -> String? {
+    private nonisolated static func runCommandOutputSync(_ path: String, args: [String]) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
