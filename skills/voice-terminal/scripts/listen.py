@@ -23,16 +23,24 @@ import socket
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
-import tty
 import urllib.error
 import urllib.request
 import uuid
 import wave
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+IS_WINDOWS = platform.system() == "Windows"
+if IS_WINDOWS:
+    import msvcrt  # type: ignore[import-not-found]
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+else:
+    import termios  # type: ignore[import-not-found]
+    import tty  # type: ignore[import-not-found]
+    msvcrt = None  # type: ignore[assignment]
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -439,6 +447,23 @@ def rms_to_bar(rms: float) -> str:
     return BARS[idx]
 
 
+def detect_windows_mic() -> Optional[str]:
+    """Auto-detect the first DirectShow audio input device on Windows."""
+    res = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = (res.stderr or "") + "\n" + (res.stdout or "")
+    for line in output.splitlines():
+        if "(audio)" in line and '"' in line:
+            parts = line.split('"')
+            if len(parts) >= 2 and parts[1].strip():
+                return parts[1].strip()
+    return None
+
+
 def build_ffmpeg_cmd(device: Optional[str], test_file: Optional[str]) -> List[str]:
     base = ["ffmpeg", "-nostdin", "-loglevel", "error"]
     if test_file:
@@ -462,6 +487,25 @@ def build_ffmpeg_cmd(device: Optional[str], test_file: Optional[str]) -> List[st
             "avfoundation",
             "-i",
             dev,
+            "-ac",
+            str(CHANNELS),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+    elif system == "Windows":
+        dev = device or detect_windows_mic()
+        if not dev:
+            raise RuntimeError(
+                "No Windows microphone detected via DirectShow. Pass --device \"<Mic Name>\"."
+            )
+        return base + [
+            "-f",
+            "dshow",
+            "-i",
+            f"audio={dev}",
             "-ac",
             str(CHANNELS),
             "-ar",
@@ -546,11 +590,11 @@ def record_audio(
     fd_audio = proc.stdout.fileno()
     interactive_tty = (not test_file) and sys.stdin.isatty()
     old_tty_attrs = None
-    if interactive_tty:
+    if interactive_tty and not IS_WINDOWS and termios is not None and tty is not None:
         try:
             old_tty_attrs = termios.tcgetattr(sys.stdin.fileno())
             tty.setcbreak(sys.stdin.fileno())
-        except termios.error:
+        except Exception:
             interactive_tty = False
             old_tty_attrs = None
 
@@ -624,28 +668,49 @@ def record_audio(
 
     try:
         while not cancelled and not stop_requested:
-            watch_fds = [fd_audio]
-            if interactive_tty:
-                watch_fds.append(sys.stdin.fileno())
-
-            try:
-                ready, _, _ = select.select(watch_fds, [], [], 0.15)
-            except InterruptedError:
-                continue
-
-            if interactive_tty and sys.stdin.fileno() in ready:
-                ch = os.read(sys.stdin.fileno(), 1)
-                if ch in (b"\r", b"\n", b" "):
-                    stop_requested = True
-                    break
-                if ch in (b"\x03", b"\x1b"):
-                    cancelled = True
-                    break
-
-            if fd_audio in ready:
-                data = os.read(fd_audio, CHUNK_BYTES)
+            if IS_WINDOWS:
+                if interactive_tty and msvcrt is not None and msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\r", "\n", " "):
+                        stop_requested = True
+                        break
+                    if ch in ("\x03", "\x1b"):
+                        cancelled = True
+                        break
+                data = proc.stdout.read(CHUNK_BYTES)
                 if not data:
                     break
+                ready_audio = True
+            else:
+                watch_fds = [fd_audio]
+                if interactive_tty:
+                    watch_fds.append(sys.stdin.fileno())
+
+                try:
+                    ready, _, _ = select.select(watch_fds, [], [], 0.15)
+                except InterruptedError:
+                    continue
+
+                if interactive_tty and sys.stdin.fileno() in ready:
+                    ch = os.read(sys.stdin.fileno(), 1)
+                    if ch in (b"\r", b"\n", b" "):
+                        stop_requested = True
+                        break
+                    if ch in (b"\x03", b"\x1b"):
+                        cancelled = True
+                        break
+
+                if fd_audio in ready:
+                    data = os.read(fd_audio, CHUNK_BYTES)
+                    if not data:
+                        break
+                    ready_audio = True
+                elif proc.poll() is not None:
+                    break
+                else:
+                    ready_audio = False
+
+            if ready_audio:
                 buffer.extend(data)
 
                 while len(buffer) >= CHUNK_BYTES:
@@ -733,8 +798,6 @@ def record_audio(
                     if total_chunks >= max_chunks_limit:
                         stop_requested = True
                         break
-            elif proc.poll() is not None:
-                break
 
         if buffer:
             chunks.append(bytes(buffer))
@@ -742,10 +805,10 @@ def record_audio(
         signal.signal(signal.SIGINT, prev_sigint)
         if hasattr(signal, "SIGUSR1") and prev_sigusr1 is not None:
             signal.signal(signal.SIGUSR1, prev_sigusr1)
-        if old_tty_attrs is not None:
+        if old_tty_attrs is not None and termios is not None:
             try:
                 termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty_attrs)
-            except termios.error:
+            except Exception:
                 pass
         try:
             proc.terminate()
@@ -903,22 +966,37 @@ def main() -> int:
         return 1
 
     if not shutil.which("ffmpeg"):
-        sys.stderr.write("voice-terminal: ffmpeg not found. Run setup.sh first.\n")
+        hint = "Run setup.ps1 (Windows) or setup.sh (macOS/Linux) first."
+        sys.stderr.write(f"voice-terminal: ffmpeg not found. {hint}\n")
         return 2
 
-    if not model_path and not (use_groq and get_groq_api_key()):
-        sys.stderr.write(
-            "voice-terminal: no Whisper GGML model found and no GROQ_API_KEY set. Run setup.sh first.\n"
-        )
-        return 2
+    # Windows uses Groq whisper-large-v3 only (no local whisper.cpp build needed)
+    if IS_WINDOWS:
+        if not get_groq_api_key():
+            sys.stderr.write(
+                "voice-terminal (Windows): GROQ_API_KEY is required.\n"
+                "Get a free key at https://console.groq.com/keys and run setup.ps1 (or set GROQ_API_KEY).\n"
+            )
+            return 2
+        use_groq = True
+        use_server = False
+        whisper_cli = None
+        model_path = None
+        args.no_live = True
+    else:
+        if not model_path and not (use_groq and get_groq_api_key()):
+            sys.stderr.write(
+                "voice-terminal: no Whisper GGML model found and no GROQ_API_KEY set. Run setup.sh first.\n"
+            )
+            return 2
 
-    use_server = False
-    if not args.no_server and model_path:
-        use_server = ensure_whisper_server(model_path=model_path, threads=args.threads)
+        use_server = False
+        if not args.no_server and model_path:
+            use_server = ensure_whisper_server(model_path=model_path, threads=args.threads)
 
-    if not use_server and not whisper_cli and not (use_groq and get_groq_api_key()):
-        sys.stderr.write("voice-terminal: neither Groq API nor local Whisper is available.\n")
-        return 2
+        if not use_server and not whisper_cli and not (use_groq and get_groq_api_key()):
+            sys.stderr.write("voice-terminal: neither Groq API nor local Whisper is available.\n")
+            return 2
 
     pcm_bytes, cancelled = record_audio(
         silence_seconds=args.silence,

@@ -10,14 +10,15 @@ Local, offline speech-to-text for terminal AI agents using `ffmpeg` and `whisper
 ## When Invoked
 
 1. **Locate the skill scripts directory** (`scripts/` next to this `SKILL.md`, typically `~/.agents/skills/voice-terminal/scripts` or `~/.claude/skills/voice-terminal/scripts`).
-2. **If dependencies or model are missing** (first run or user asks to set up):
-   - Run `bash <scripts>/setup.sh --check` first.
-   - If anything is missing, ask the user before installing packages or downloading a model, then run `bash <scripts>/setup.sh` (add `--bar` if they want the persistent `🎙` tmux status-bar icon and `Ctrl+G` hotkey).
+2. **If dependencies or credentials are missing** (first run or user asks to set up):
+   - **macOS / Linux:** Run `bash <scripts>/setup.sh --check` first. If anything is missing, ask the user before installing packages or downloading a model, then run `bash <scripts>/setup.sh` (add `--bar` for tmux/zsh `🎙` bar + `Ctrl+G`, and `bash <scripts>/launch-bar.sh` on macOS for the native `Cmd+T` floating pill bar).
+   - **Windows (Groq-only):** Run `powershell -ExecutionPolicy Bypass -File <scripts>\setup.ps1 -Check`. Windows uses Groq's free `whisper-large-v3` API (`GROQ_API_KEY` or `%USERPROFILE%\.config\termivoice\groq_key`) + `ffmpeg` (DirectShow) with no local `whisper.cpp` build required.
 3. **To listen for a spoken prompt:**
    - Run:
      ```bash
      python3 <scripts>/listen.py --silence 5.0
      ```
+     *(On Windows, use `python <scripts>\listen.py --silence 5.0`.)*
    - `stderr` renders the clean 1-line mic UI (`● 🎙` + live waveform bars → `◌ ✦ Transcribing…` → `✓ "<transcript>"`).
    - `stdout` returns **only** the plain transcribed text.
 4. **Act on the transcript immediately:**
