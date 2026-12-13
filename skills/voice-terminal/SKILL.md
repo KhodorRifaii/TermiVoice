@@ -32,9 +32,10 @@ Local, offline speech-to-text for terminal AI agents using `ffmpeg` and `whisper
 - `--threshold <rms>`: adjust mic sensitivity if background noise prevents auto-stop (default `0.012`; raise to `0.025` in noisy rooms).
 - `--device <id>`: select audio input device (macOS default `:0`, Linux default `default`).
 
-## Persistent Terminal Icon (`--bar`)
+## Persistent Terminal Icon (`--bar`) & Floating macOS Pill Bar
 
 When the user asks for the small `🎙` icon in their terminal bar or `Ctrl+G` inline voice hotkey:
 - Run `bash <scripts>/setup.sh --bar`.
-- In **tmux** (`~/.tmux.conf`): adds `bar-status.sh` (`🎙` idle / `🔴 🎙` recording) and binds `Ctrl+G` to a borderless 1-line overlay right at the input line (`tmux-talk.sh`) that stops on `Enter`/`Space` (or 5s silence) and types the transcript straight onto the active input line without sending.
+- In **tmux** (`~/.tmux.conf`): adds `bar-status.sh` (`🎙` idle / `🔴 🎙` recording) and binds `Ctrl+G` to a sleek **rounded dark bottom bar** (`tmux-talk.sh`) that stops on `Enter`/`Space` (or 5s silence) and types the transcript straight onto the active input line without sending.
 - In **zsh** (`~/.zshrc`): sources `voice-terminal.zsh` to show `🎙` on the prompt line (`RPROMPT`) and bind `Ctrl+G` to dictate directly into the live command buffer.
+- On **macOS**, when the user wants a **clickable floating pill bar** (rounded dark glass input bar with clickable `🎙` mic / `⏹` stop / `↑` send buttons): run `bash <scripts>/launch-bar.sh`. It compiles `VoiceBar.swift` once locally and floats over any terminal, sending confirmed prompts straight into the active tmux pane (or clipboard).

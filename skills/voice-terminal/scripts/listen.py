@@ -241,12 +241,19 @@ def record_audio(
     max_chunks_limit = max(1, int(round(max_duration / CHUNK_SECONDS)))
 
     prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigusr1 = signal.getsignal(signal.SIGUSR1) if hasattr(signal, "SIGUSR1") else None
 
     def handle_sigint(_signum, _frame):
         nonlocal cancelled
         cancelled = True
 
+    def handle_sigusr1(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
     signal.signal(signal.SIGINT, handle_sigint)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, handle_sigusr1)
 
     set_recording_lock(True)
     buffer = bytearray()
@@ -306,7 +313,7 @@ def record_audio(
                             stop_hint += " · Enter/Space to stop"
                         hint = f"{DIM}Listening… ({stop_hint}){RESET}"
 
-                    render_ui(f"{dot}●{RESET} 🎙  {CYAN}{wave_str}{RESET}  {hint}", show_ui)
+                    render_ui(f" {dot}●{RESET} 🎙  {CYAN}{wave_str}{RESET}  {hint}", show_ui)
 
                     if heard_speech and silent_chunks >= silence_chunks_limit:
                         stop_requested = True
@@ -324,6 +331,8 @@ def record_audio(
             chunks.append(bytes(buffer))
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
+        if hasattr(signal, "SIGUSR1") and prev_sigusr1 is not None:
+            signal.signal(signal.SIGUSR1, prev_sigusr1)
         if old_tty_attrs is not None:
             try:
                 termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_tty_attrs)

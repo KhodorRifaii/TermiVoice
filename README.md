@@ -31,10 +31,16 @@ Then run the one-time local setup:
 bash ~/.agents/skills/voice-terminal/scripts/setup.sh
 ```
 
-Want the persistent `🎙` icon in your `tmux` status bar + `Ctrl+G` hotkey too?
+Want the persistent `🎙` icon in your `tmux`/`zsh` bar + `Ctrl+G` rounded bottom overlay?
 
 ```bash
 bash ~/.agents/skills/voice-terminal/scripts/setup.sh --bar
+```
+
+On **macOS**, want the **clickable floating rounded pill bar** (with live text preview, clickable mic/stop, and send button)?
+
+```bash
+bash ~/.agents/skills/voice-terminal/scripts/launch-bar.sh
 ```
 
 ## Usage
