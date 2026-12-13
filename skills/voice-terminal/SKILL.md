@@ -34,6 +34,7 @@ Local, offline speech-to-text for terminal AI agents using `ffmpeg` and `whisper
 
 ## Persistent Terminal Icon (`--bar`)
 
-When the user asks for the small `🎙` icon in their terminal bar or `Ctrl+G` voice hotkey:
+When the user asks for the small `🎙` icon in their terminal bar or `Ctrl+G` inline voice hotkey:
 - Run `bash <scripts>/setup.sh --bar`.
-- This adds `bar-status.sh` (`🎙` idle / `🔴 🎙` recording) to `~/.tmux.conf` and binds `Ctrl+G` to open a compact 5-line voice popup (`tmux-talk.sh`) that transcribes and types directly into the active terminal pane.
+- In **tmux** (`~/.tmux.conf`): adds `bar-status.sh` (`🎙` idle / `🔴 🎙` recording) and binds `Ctrl+G` to a borderless 1-line overlay right at the input line (`tmux-talk.sh`) that stops on `Enter`/`Space` (or 5s silence) and types the transcript straight onto the active input line without sending.
+- In **zsh** (`~/.zshrc`): sources `voice-terminal.zsh` to show `🎙` on the prompt line (`RPROMPT`) and bind `Ctrl+G` to dictate directly into the live command buffer.

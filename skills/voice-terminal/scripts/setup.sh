@@ -125,6 +125,8 @@ if [ "$INSTALL_BAR" -eq 1 ]; then
   TMUX_CONF="$HOME/.tmux.conf"
   BAR_SCRIPT="$SCRIPT_DIR/bar-status.sh"
   TMUX_TALK="$SCRIPT_DIR/tmux-talk.sh"
+  ZSH_WIDGET="$SCRIPT_DIR/voice-terminal.zsh"
+  ZSHRC="$HOME/.zshrc"
   MARKER_START="# >>> voice-terminal >>>"
   MARKER_END="# <<< voice-terminal <<<"
 
@@ -137,15 +139,27 @@ $MARKER_START
 set -g status-interval 1
 set -g status-right-length 40
 set -g status-right " #($BAR_SCRIPT) Ctrl+G │ %H:%M "
-bind-key -n C-g display-popup -E -w 66 -h 5 "bash '$TMUX_TALK' '#{pane_id}'"
+bind-key -n C-g display-popup -E -B -x 0 -y S -w 100% -h 1 "bash '$TMUX_TALK' '#{pane_id}'"
 $MARKER_END
 EOF
-    echo "✓ tmux bar:    added 🎙 icon + Ctrl+G popup hotkey to $TMUX_CONF"
+    echo "✓ tmux bar:    added 🎙 icon + borderless 1-line Ctrl+G overlay to $TMUX_CONF"
   fi
 
   if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
     tmux source-file "$TMUX_CONF" 2>/dev/null || true
     echo "✓ tmux:        reloaded config"
+  fi
+
+  if [ -f "$ZSHRC" ] && grep -qF "$MARKER_START" "$ZSHRC"; then
+    echo "✓ zsh prompt:  already configured in $ZSHRC"
+  else
+    cat >> "$ZSHRC" <<EOF
+
+$MARKER_START
+[ -f "$ZSH_WIDGET" ] && source "$ZSH_WIDGET"
+$MARKER_END
+EOF
+    echo "✓ zsh prompt:  added 🎙 prompt icon + Ctrl+G inline dictation to $ZSHRC"
   fi
 fi
 
