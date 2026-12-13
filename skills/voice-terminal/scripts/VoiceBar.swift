@@ -1,28 +1,34 @@
 import AppKit
+import AVFoundation
+import Speech
 import SwiftUI
-
-final class LockedLineBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending = ""
-
-    func appendAndPopLines(_ str: String) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        pending += str
-        var lines: [String] = []
-        while let nl = pending.firstIndex(of: "\n") {
-            lines.append(String(pending[..<nl]))
-            pending = String(pending[pending.index(after: nl)...])
-        }
-        return lines
-    }
-}
 
 enum BarState: Equatable {
     case idle
     case listening
-    case transcribing
 }
+
+enum DictationLocale: String, CaseIterable {
+    case en = "en-US"
+    case ar = "ar-SA"
+
+    var shortLabel: String {
+        switch self {
+        case .en: return "EN"
+        case .ar: return "AR"
+        }
+    }
+
+    var next: DictationLocale {
+        self == .en ? .ar : .en
+    }
+}
+
+private let contextualTechTerms: [String] = [
+    "GitHub", "Claude", "Codex", "ChatGPT", "Antigravity", "Jarvis",
+    "TermiVoice", "tmux", "React", "Next.js", "Python", "TypeScript",
+    "Swift", "API", "PR", "commit", "push", "pull", "branch", "merge",
+]
 
 @MainActor
 final class VoiceBarModel: ObservableObject {
@@ -30,125 +36,185 @@ final class VoiceBarModel: ObservableObject {
     @Published var state: BarState = .idle
     @Published var statusNote: String = ""
     @Published var pulse: Bool = false
+    @Published var locale: DictationLocale {
+        didSet {
+            UserDefaults.standard.set(locale.rawValue, forKey: "TermiVoiceLocale")
+        }
+    }
 
-    private var process: Process?
-    private let listenScript: String
+    private var audioEngine: AVAudioEngine?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var silenceTimer: Timer?
+    private var baseText: String = ""
+    private var heardSpeech: Bool = false
+    private var lastActivityTime: Date = Date()
+    private let silenceLimit: TimeInterval = 5.0
 
-    init(listenScript: String) {
-        self.listenScript = listenScript
+    init() {
+        let saved = UserDefaults.standard.string(forKey: "TermiVoiceLocale") ?? "en-US"
+        self.locale = DictationLocale(rawValue: saved) ?? .en
+    }
+
+    func toggleLocale() {
+        let wasListening = (state == .listening)
+        if wasListening {
+            stopListening(reason: nil)
+        }
+        locale = locale.next
+        statusNote = "Language: \(locale.shortLabel)"
+        if wasListening {
+            startListening()
+        }
     }
 
     func toggleMic() {
         switch state {
         case .idle:
-            startListening()
+            requestPermissionAndStart()
         case .listening:
-            stopListeningNow()
-        case .transcribing:
-            break
+            stopListening(reason: "Ready — press Enter to send")
+        }
+    }
+
+    private func requestPermissionAndStart() {
+        let authStatus = SFSpeechRecognizer.authorizationStatus()
+        switch authStatus {
+        case .authorized:
+            startListening()
+        case .notDetermined:
+            statusNote = "Allow Speech Recognition…"
+            SFSpeechRecognizer.requestAuthorization { status in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if status == .authorized {
+                        self.startListening()
+                    } else {
+                        self.statusNote = "Enable Speech in System Settings → Privacy"
+                    }
+                }
+            }
+        case .denied, .restricted:
+            statusNote = "Enable Speech in System Settings → Privacy"
+        @unknown default:
+            statusNote = "Speech permission unavailable"
         }
     }
 
     private func startListening() {
-        statusNote = "Listening live…"
-        state = .listening
-        pulse = true
-        let baseText = self.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        stopListening(reason: nil)
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["python3", "-u", listenScript, "--silence", "5.0", "--stream-partials"]
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale.rawValue)),
+              recognizer.isAvailable
+        else {
+            statusNote = "Speech recognizer unavailable for \(locale.shortLabel)"
+            return
+        }
 
-        var env = ProcessInfo.processInfo.environment
-        let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
-        proc.environment = env
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // Activate MacBook hardware Voice Processing (beamforming + noise cancellation + AGC)
+        try? inputNode.setVoiceProcessingEnabled(true)
 
-        // Stream live partial transcripts into the text field while speaking
-        let errHandle = errPipe.fileHandleForReading
-        let lineBuffer = LockedLineBuffer()
-        errHandle.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
-            let lines = lineBuffer.appendAndPopLines(str)
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.contextualStrings = contextualTechTerms
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
 
-            for line in lines {
-                if line.hasPrefix("PARTIAL:") {
-                    let partial = String(line.dropFirst("PARTIAL:".count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !partial.isEmpty else { continue }
-                    DispatchQueue.main.async {
-                        guard let self, self.state == .listening else { return }
-                        self.text = baseText.isEmpty ? partial : baseText + " " + partial
+        let recordingFormat = inputNode.outputFormat(forBus: 0)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
+            request.append(buffer)
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            statusNote = "Mic error: \(error.localizedDescription)"
+            return
+        }
+
+        self.audioEngine = engine
+        self.recognitionRequest = request
+        self.baseText = self.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.heardSpeech = false
+        self.lastActivityTime = Date()
+        self.state = .listening
+        self.pulse = true
+        self.statusNote = "Listening (\(locale.shortLabel))…"
+
+        self.recognitionTask = recognizer.recognitionTask(with: request) { result, error in
+            let bestText = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let hasError = (error != nil)
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state == .listening else { return }
+
+                if let spoken = bestText, !spoken.isEmpty {
+                    let combined = self.baseText.isEmpty ? spoken : self.baseText + " " + spoken
+                    if combined != self.text {
+                        self.text = combined
+                        self.heardSpeech = true
+                        self.lastActivityTime = Date()
                     }
+                }
+
+                if isFinal {
+                    self.stopListening(reason: "Ready — press Enter to send")
+                } else if hasError && !self.heardSpeech {
+                    self.stopListening(reason: "No speech detected")
+                } else if hasError {
+                    self.stopListening(reason: "Ready — press Enter to send")
                 }
             }
         }
 
-        self.process = proc
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                errHandle.readabilityHandler = nil
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let transcript = String(data: outData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let code = proc.terminationStatus
-
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.process = nil
-                    self.state = .idle
-                    self.pulse = false
-
-                    if code == 0, !transcript.isEmpty {
-                        self.text = baseText.isEmpty ? transcript : baseText + " " + transcript
-                        self.statusNote = "Ready — press Enter to send"
-                    } else if code == 130 {
-                        self.text = baseText
-                        self.statusNote = "Cancelled"
-                    } else {
-                        self.text = baseText
-                        self.statusNote = "No speech detected"
-                    }
-                }
-            } catch {
-                errHandle.readabilityHandler = nil
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.process = nil
-                    self.state = .idle
-                    self.pulse = false
-                    self.statusNote = "Mic error"
+        // Auto-stop after 5 seconds of silence once speech begins (or 15s initial wait)
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.state == .listening else { return }
+                let elapsed = Date().timeIntervalSince(self.lastActivityTime)
+                if self.heardSpeech && elapsed >= self.silenceLimit {
+                    self.stopListening(reason: "Ready — press Enter to send")
+                } else if !self.heardSpeech && elapsed >= 15.0 {
+                    self.stopListening(reason: "No speech detected")
                 }
             }
         }
     }
 
-    func stopListeningNow() {
-        guard let proc = process, proc.isRunning else { return }
-        state = .transcribing
-        pulse = false
-        kill(proc.processIdentifier, SIGUSR1)
-    }
+    func stopListening(reason: String?) {
+        silenceTimer?.invalidate()
+        silenceTimer = nil
 
-    func cancelListening() {
-        guard let proc = process, proc.isRunning else { return }
-        proc.interrupt()
-        process = nil
+        if let engine = audioEngine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+
+        audioEngine = nil
+        recognitionRequest = nil
+        recognitionTask = nil
         state = .idle
         pulse = false
-        statusNote = "Cancelled"
+        if let reason {
+            statusNote = reason
+        }
     }
 
     func sendToTerminal() {
+        if state == .listening {
+            stopListening(reason: nil)
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -183,7 +249,6 @@ final class VoiceBarModel: ObservableObject {
     }
 
     private func findTargetPane(tmux: String) -> String? {
-        // Prefer active visible pane in an attached tmux session
         if let out = Self.runCommandOutputSync(
             tmux,
             args: ["list-panes", "-a", "-F", "#{session_attached} #{window_active} #{pane_active} #{pane_id}"]
@@ -244,39 +309,32 @@ struct VoiceBarView: View {
     let onClose: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 11) {
             // Left status badge
             Group {
-                switch model.state {
-                case .idle:
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(Color(red: 0.48, green: 0.68, blue: 1.0))
-                case .listening:
+                if model.state == .listening {
                     Circle()
                         .fill(Color(red: 1.0, green: 0.37, blue: 0.34))
                         .frame(width: 9, height: 9)
                         .scaleEffect(model.pulse ? 1.25 : 0.85)
                         .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true), value: model.pulse)
-                case .transcribing:
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.75)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Color(red: 0.48, green: 0.68, blue: 1.0))
                 }
             }
             .frame(width: 18)
 
-            // Center text input / auto-scrolling live transcript preview
+            // Center text input / instant auto-scrolling live transcript
             VStack(alignment: .leading, spacing: 1) {
-                if model.state == .listening || model.state == .transcribing {
+                if model.state == .listening {
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 0) {
                                 Text(
                                     model.text.isEmpty
-                                        ? (model.state == .transcribing
-                                            ? "Transcribing…"
-                                            : "Listening… click stop or pause 5s")
+                                        ? "Listening… click stop or pause 5s"
                                         : model.text
                                 )
                                 .font(.system(size: 14, weight: .regular))
@@ -289,8 +347,8 @@ struct VoiceBarView: View {
                                     .id("liveEnd")
                             }
                         }
-                        .onChange(of: model.text) { _ in
-                            withAnimation(.easeOut(duration: 0.15)) {
+                        .onChange(of: model.text) { _, _ in
+                            withAnimation(.easeOut(duration: 0.12)) {
                                 proxy.scrollTo("liveEnd", anchor: .trailing)
                             }
                         }
@@ -319,14 +377,29 @@ struct VoiceBarView: View {
                 }
             }
 
-            // Right mic / stop button (matching the clean right-side icon in the reference)
+            // Compact language switcher (EN / AR)
+            Button(action: { model.toggleLocale() }) {
+                Text(model.locale.shortLabel)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.70))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Switch dictation language (EN / AR)")
+
+            // Right mic / stop button
             Button(action: { model.toggleMic() }) {
                 Image(systemName: model.state == .listening ? "stop.fill" : "mic.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(
                         model.state == .listening
                             ? Color(red: 1.0, green: 0.37, blue: 0.34)
-                            : Color.white.opacity(0.78)
+                            : Color.white.opacity(0.82)
                     )
                     .frame(width: 30, height: 30)
                     .background(
@@ -339,7 +412,7 @@ struct VoiceBarView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(model.state == .listening ? "Stop & transcribe now" : "Start voice dictation (5s silence auto-stop)")
+            .help(model.state == .listening ? "Stop dictating" : "Start live voice dictation")
 
             // Send button
             Button(action: { model.sendToTerminal() }) {
@@ -367,7 +440,7 @@ struct VoiceBarView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
-        .frame(width: 680, height: 54)
+        .frame(width: 700, height: 54)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.95))
@@ -388,20 +461,15 @@ final class FloatingPanel: NSPanel {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
-    private let listenScript: String
-
-    init(listenScript: String) {
-        self.listenScript = listenScript
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let model = VoiceBarModel(listenScript: listenScript)
+        let model = VoiceBarModel()
         let view = VoiceBarView(model: model) {
             NSApp.terminate(nil)
         }
 
         let panel = FloatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 54),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 54),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -416,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let screen = NSScreen.main {
             let vf = screen.visibleFrame
-            let x = vf.origin.x + (vf.width - 680) / 2.0
+            let x = vf.origin.x + (vf.width - 700) / 2.0
             let y = vf.origin.y + 42.0
             panel.setFrameOrigin(NSPoint(x: x, y: y))
         }
@@ -426,15 +494,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// Entry point
 MainActor.assumeIsolated {
-    let scriptArg = CommandLine.arguments.count > 1
-        ? CommandLine.arguments[1]
-        : (NSHomeDirectory() + "/.agents/skills/voice-terminal/scripts/listen.py")
-
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate = AppDelegate(listenScript: scriptArg)
+    let delegate = AppDelegate()
     app.delegate = delegate
     app.run()
 }
