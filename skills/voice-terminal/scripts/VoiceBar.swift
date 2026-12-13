@@ -694,11 +694,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleGlobalHotKey() {
-        guard let panel, let model else { return }
-        if !panel.isVisible {
+        guard let panel else { return }
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
             panel.orderFrontRegardless()
+            panel.makeKey()
         }
-        model.toggleMic()
     }
 }
 
