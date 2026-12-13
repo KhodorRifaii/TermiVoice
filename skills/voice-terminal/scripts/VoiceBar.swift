@@ -32,8 +32,22 @@ private let contextualTechTerms: [String] = [
     "Swift", "API", "PR", "commit", "push", "pull", "branch", "merge",
 ]
 
-/// Thread-safe audio writer that records AVAudioEngine's hardware Voice-Processed
-/// mic buffers directly to a 16 kHz mono 16-bit PCM WAV file for Groq / local Whisper polish.
+private func debugLog(_ msg: String) {
+    let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
+    let url = URL(fileURLWithPath: "/tmp/termivoice-debug.log")
+    if let data = line.data(using: .utf8) {
+        if FileManager.default.fileExists(atPath: url.path),
+           let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+}
+
+/// Thread-safe audio writer that records AVAudioEngine's mic buffers
 final class DenoisedWavRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var file: AVAudioFile?
@@ -162,16 +176,19 @@ final class VoiceBarModel: ObservableObject {
 
     private func requestPermissionAndStart() {
         let authStatus = SFSpeechRecognizer.authorizationStatus()
+        debugLog("requestPermissionAndStart speechAuth=\(authStatus.rawValue)")
         switch authStatus {
         case .authorized:
-            startListening()
+            checkMicAndStart()
         case .notDetermined:
+            NSApp.activate(ignoringOtherApps: true)
             statusNote = "Allow Speech Recognition…"
             SFSpeechRecognizer.requestAuthorization { [weak self] status in
                 DispatchQueue.main.async {
                     guard let self else { return }
+                    debugLog("speechAuth callback=\(status.rawValue)")
                     if status == .authorized {
-                        self.startListening()
+                        self.checkMicAndStart()
                     } else {
                         self.statusNote = "Enable Speech in System Settings → Privacy"
                     }
@@ -184,32 +201,59 @@ final class VoiceBarModel: ObservableObject {
         }
     }
 
+    private func checkMicAndStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startListening()
+        case .notDetermined:
+            NSApp.activate(ignoringOtherApps: true)
+            statusNote = "Allow Microphone access…"
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    debugLog("micAuth granted=\(granted)")
+                    if granted {
+                        self.startListening()
+                    } else {
+                        self.statusNote = "Enable Microphone in System Settings → Privacy"
+                    }
+                }
+            }
+        case .denied, .restricted:
+            statusNote = "Enable Microphone in System Settings → Privacy"
+        @unknown default:
+            startListening()
+        }
+    }
+
     private func startListening() {
         stopAndPolish(runPolish: false, reason: nil)
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale.rawValue)),
               recognizer.isAvailable
         else {
+            debugLog("recognizer unavailable for \(locale.rawValue)")
             statusNote = "Speech recognizer unavailable for \(locale.shortLabel)"
             return
         }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-
-        // Activate MacBook Pro hardware Voice Processing (beamforming + noise cancellation + AGC)
-        try? inputNode.setVoiceProcessingEnabled(true)
-
         let recordingFormat = inputNode.outputFormat(forBus: 0)
+        debugLog("startListening locale=\(locale.rawValue) format=\(recordingFormat.sampleRate)Hz ch=\(recordingFormat.channelCount)")
+
+        guard recordingFormat.sampleRate > 0 && recordingFormat.channelCount > 0 else {
+            statusNote = "No active microphone input"
+            return
+        }
+
         let recorder = DenoisedWavRecorder(inputFormat: recordingFormat)
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.contextualStrings = contextualTechTerms
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        request.requiresOnDeviceRecognition = false
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
@@ -223,6 +267,7 @@ final class VoiceBarModel: ObservableObject {
         } catch {
             inputNode.removeTap(onBus: 0)
             recorder?.close()
+            debugLog("engine.start error: \(error)")
             statusNote = "Mic error: \(error.localizedDescription)"
             return
         }
@@ -235,12 +280,12 @@ final class VoiceBarModel: ObservableObject {
         self.lastActivityTime = Date()
         self.state = .listening
         self.pulse = true
-        self.statusNote = "Listening (Mixed EN/AR)…"
+        self.statusNote = "Listening (\(locale.shortLabel))…"
 
         self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let bestText = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
-            let hasError = (error != nil)
+            let errDesc = error?.localizedDescription
 
             DispatchQueue.main.async {
                 guard let self, self.state == .listening else { return }
@@ -254,11 +299,15 @@ final class VoiceBarModel: ObservableObject {
                     }
                 }
 
+                if let errDesc {
+                    debugLog("recognitionTask error: \(errDesc)")
+                }
+
                 if isFinal {
                     self.stopAndPolish(runPolish: true, reason: nil)
-                } else if hasError && !self.heardSpeech {
-                    self.stopAndPolish(runPolish: true, reason: nil)
-                } else if hasError {
+                } else if let errDesc, !self.heardSpeech {
+                    self.stopAndPolish(runPolish: false, reason: "Speech: \(errDesc)")
+                } else if errDesc != nil {
                     self.stopAndPolish(runPolish: true, reason: nil)
                 }
             }
