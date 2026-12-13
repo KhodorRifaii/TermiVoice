@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon
 import Speech
 import SwiftUI
 
@@ -612,6 +613,9 @@ final class FloatingPanel: NSPanel {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
+    private var model: VoiceBarModel?
+    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyHandlerRef: EventHandlerRef?
     private let listenScript: String
 
     init(listenScript: String) {
@@ -620,9 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let model = VoiceBarModel(listenScript: listenScript)
-        let view = VoiceBarView(model: model) {
-            NSApp.terminate(nil)
-        }
+        self.model = model
 
         let panel = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 54),
@@ -630,6 +632,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
+        let view = VoiceBarView(model: model) { [weak panel] in
+            if NSEvent.modifierFlags.contains(.option) {
+                NSApp.terminate(nil)
+            } else {
+                panel?.orderOut(nil)
+            }
+        }
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -647,6 +656,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panel.orderFrontRegardless()
         self.panel = panel
+        registerGlobalCmdTHotKey()
+    }
+
+    private func registerGlobalCmdTHotKey() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, _, userData in
+                guard let userData else { return noErr }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    delegate.handleGlobalHotKey()
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            selfPtr,
+            &hotKeyHandlerRef
+        )
+
+        let hotKeyID = EventHotKeyID(signature: OSType(0x54564F43), id: 1) // 'TVOC'
+        // kVK_ANSI_T = 17, cmdKey = Cmd+T
+        RegisterEventHotKey(
+            UInt32(kVK_ANSI_T),
+            UInt32(cmdKey),
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+    }
+
+    private func handleGlobalHotKey() {
+        guard let panel, let model else { return }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+        model.toggleMic()
     }
 }
 

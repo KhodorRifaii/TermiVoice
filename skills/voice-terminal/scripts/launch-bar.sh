@@ -54,7 +54,7 @@ if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
     exit 2
   fi
   echo "Building native TermiVoice.app (Apple Speech + Voice Processing)..." >&2
-  swiftc -O -framework AppKit -framework SwiftUI -framework Speech -framework AVFoundation "$SRC" -o "$BIN"
+  swiftc -O -framework AppKit -framework SwiftUI -framework Speech -framework AVFoundation -framework Carbon "$SRC" -o "$BIN"
   codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
 fi
 
