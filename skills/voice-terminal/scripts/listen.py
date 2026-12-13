@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """
-TermiVoice (voice-terminal): Minimal local voice-to-terminal listener & live Whisper transcriber.
+TermiVoice (voice-terminal): Fast, local voice-to-terminal listener & live Whisper transcriber.
 
-Captures microphone audio via ffmpeg, applies far-field audio boost (highpass +
-dynaudnorm), streams live partial transcriptions while you speak, auto-stops
-after 5 seconds of silence (or Enter/Space/SIGUSR1), and prints the final plain
-transcript to stdout so any AI coding agent can read and act on it immediately.
+Uses a warm local whisper-server (Metal/GPU resident in RAM, ~0.2s latency) with
+automatic fallback to whisper-cli, uniform peak normalization (no silence hiss
+pumping), live partial streaming while you speak, and 5-second silence auto-stop.
 """
 
 from __future__ import annotations
 
 import argparse
 import array
+import io
+import json
 import math
 import os
 import platform
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,9 @@ import termios
 import threading
 import time
 import tty
+import urllib.error
+import urllib.request
+import uuid
 import wave
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -37,13 +42,15 @@ CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_SECONDS)
 CHUNK_BYTES = CHUNK_SAMPLES * SAMPLE_WIDTH
 
 LOCKFILE = Path(os.environ.get("VOICE_TERMINAL_LOCKFILE", "/tmp/voice-terminal.recording"))
+SERVER_HOST = "127.0.0.1"
+SERVER_PORT = int(os.environ.get("VOICE_TERMINAL_PORT", "8178"))
 DEFAULT_PROMPT = os.environ.get(
     "VOICE_TERMINAL_PROMPT",
     "GitHub, Claude, Codex, ChatGPT, Antigravity, Jarvis, TermiVoice, tmux, React, Python, TypeScript.",
 )
 BARS = "▁▂▃▄▅▆▇█"
 
-# ANSI palette (clean dark-terminal accents)
+# ANSI palette
 RESET = "\033[0m"
 DIM = "\033[2m"
 RED_BRIGHT = "\033[38;5;203m"
@@ -63,6 +70,10 @@ def find_whisper_cli() -> Optional[str]:
     return None
 
 
+def find_whisper_server() -> Optional[str]:
+    return shutil.which("whisper-server")
+
+
 def find_model(explicit: Optional[str] = None) -> Optional[Path]:
     if explicit:
         p = Path(explicit).expanduser()
@@ -77,7 +88,7 @@ def find_model(explicit: Optional[str] = None) -> Optional[Path]:
     search_dirs = [
         Path.home() / ".cache" / "voice-terminal",
         Path.home() / "Documents" / "Jarvis" / "models",
-        Path.home() / ".local" / "share/whisper",
+        Path.home() / ".local" / "share" / "whisper",
         Path("/opt/homebrew/share/whisper-cpp/models"),
         Path("/usr/local/share/whisper-cpp/models"),
     ]
@@ -98,8 +109,54 @@ def find_model(explicit: Optional[str] = None) -> Optional[Path]:
     return candidates[0]
 
 
+def server_is_up(host: str = SERVER_HOST, port: int = SERVER_PORT) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_whisper_server(model_path: Path, threads: int) -> bool:
+    """Keep a warm local whisper-server running so transcription takes ~0.2s instead of ~1.1s."""
+    if server_is_up():
+        return True
+    server_bin = find_whisper_server()
+    if not server_bin:
+        return False
+    try:
+        subprocess.Popen(
+            [
+                server_bin,
+                "-m",
+                str(model_path),
+                "--host",
+                SERVER_HOST,
+                "--port",
+                str(SERVER_PORT),
+                "-t",
+                str(threads),
+                "-fa",
+                "-sns",
+                "-nth",
+                "0.65",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # Wait up to 4s for model load into Metal/RAM
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if server_is_up():
+                return True
+            time.sleep(0.1)
+    except OSError:
+        return False
+    return server_is_up()
+
+
 def compute_rms(pcm_bytes: bytes) -> float:
-    """Compute normalized RMS amplitude (0.0 .. 1.0) from 16-bit signed LE PCM."""
     if len(pcm_bytes) < 2:
         return 0.0
     samples = array.array("h")
@@ -111,6 +168,167 @@ def compute_rms(pcm_bytes: bytes) -> float:
         return 0.0
     sum_sq = sum(s * s for s in samples)
     return math.sqrt(sum_sq / len(samples)) / 32768.0
+
+
+def normalize_pcm(pcm_bytes: bytes, target_peak: float = 0.72, max_gain: float = 4.0) -> bytes:
+    """
+    Uniform peak-only gain boost for quiet far-field speech.
+    Unlike dynaudnorm, this NEVER pumps up background room noise during pauses.
+    """
+    if len(pcm_bytes) < 2:
+        return pcm_bytes
+    samples = array.array("h")
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    samples.frombytes(pcm_bytes[:usable])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return pcm_bytes
+
+    peak = max(abs(min(samples)), abs(max(samples))) / 32768.0
+    if peak < 0.005 or peak >= target_peak:
+        return pcm_bytes
+
+    gain = min(max_gain, target_peak / peak)
+    if gain <= 1.15:
+        return pcm_bytes
+
+    scaled = array.array(
+        "h",
+        (max(-32768, min(32767, int(s * gain))) for s in samples),
+    )
+    if sys.byteorder == "big":
+        scaled.byteswap()
+    return scaled.tobytes()
+
+
+def pcm_to_wav_bytes(pcm_bytes: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(SAMPLE_WIDTH)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def clean_transcript(raw: str) -> str:
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    filtered = [
+        ln
+        for ln in lines
+        if ln.lower()
+        not in (
+            "[blank_audio]",
+            "(blank audio)",
+            "[silence]",
+            "[no speech]",
+            "thank you.",
+            "thanks for watching.",
+        )
+    ]
+    text = " ".join(filtered).strip()
+    # Collapse accidental Whisper trailing duplicate sentences (e.g. "X. X.")
+    parts = [p.strip() for p in text.split(". ") if p.strip()]
+    if len(parts) >= 2:
+        deduped: List[str] = []
+        for p in parts:
+            norm = p.rstrip(".").lower()
+            if not deduped or deduped[-1].rstrip(".").lower() != norm:
+                deduped.append(p)
+        text = ". ".join(deduped)
+    return text.strip()
+
+
+def transcribe_via_server(wav_bytes: bytes, lang: str, prompt: str) -> Optional[str]:
+    boundary = f"----TermiVoice{uuid.uuid4().hex}"
+    body = bytearray()
+
+    def add_field(name: str, value: str) -> None:
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.extend(value.encode("utf-8"))
+        body.extend(b"\r\n")
+
+    add_field("response_format", "json")
+    add_field("temperature", "0.0")
+    add_field("language", lang)
+    if prompt:
+        add_field("prompt", prompt)
+
+    body.extend(f"--{boundary}\r\n".encode())
+    body.extend(
+        b'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        b"Content-Type: audio/wav\r\n\r\n"
+    )
+    body.extend(wav_bytes)
+    body.extend(f"\r\n--{boundary}--\r\n".encode())
+
+    req = urllib.request.Request(
+        f"http://{SERVER_HOST}:{SERVER_PORT}/inference",
+        data=bytes(body),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return clean_transcript(payload.get("text", ""))
+    except Exception:
+        return None
+
+
+def transcribe_pcm(
+    pcm_bytes: bytes,
+    whisper_cli: Optional[str],
+    model_path: Path,
+    lang: str,
+    threads: int,
+    prompt: str = "",
+    use_server: bool = True,
+) -> str:
+    norm_pcm = normalize_pcm(pcm_bytes)
+    wav_bytes = pcm_to_wav_bytes(norm_pcm)
+
+    if use_server and server_is_up():
+        txt = transcribe_via_server(wav_bytes=wav_bytes, lang=lang, prompt=prompt)
+        if txt is not None:
+            return txt
+
+    if not whisper_cli:
+        raise RuntimeError("Neither whisper-server nor whisper-cli is available.")
+
+    with tempfile.TemporaryDirectory(prefix="voice-terminal-") as tmp:
+        wav_path = Path(tmp) / "input.wav"
+        wav_path.write_bytes(wav_bytes)
+
+        cmd = [
+            whisper_cli,
+            "-m",
+            str(model_path),
+            "-f",
+            str(wav_path),
+            "-l",
+            lang,
+            "-nt",
+            "-np",
+            "-sns",
+            "-nth",
+            "0.65",
+            "-mc",
+            "0",
+            "-t",
+            str(threads),
+        ]
+        if prompt:
+            cmd.extend(["--prompt", prompt])
+
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()
+            raise RuntimeError(f"whisper-cli failed (exit {res.returncode}): {err}")
+
+        return clean_transcript(res.stdout)
 
 
 def rms_to_bar(rms: float) -> str:
@@ -197,83 +415,6 @@ def render_ui(text: str, enabled: bool) -> None:
         sys.stderr.flush()
 
 
-def transcribe_pcm(
-    pcm_bytes: bytes,
-    whisper_cli: str,
-    model_path: Path,
-    lang: str,
-    threads: int,
-    prompt: str = "",
-    boost_audio: bool = True,
-) -> str:
-    with tempfile.TemporaryDirectory(prefix="voice-terminal-") as tmp:
-        raw_wav = Path(tmp) / "raw.wav"
-        wav_path = Path(tmp) / "input.wav"
-        with wave.open(str(raw_wav), "wb") as wf:
-            wf.setnchannels(CHANNELS)
-            wf.setsampwidth(SAMPLE_WIDTH)
-            wf.setframerate(SAMPLE_RATE)
-            wf.writeframes(pcm_bytes)
-
-        if boost_audio:
-            # Far-field cleanup: remove low rumble + dynamic volume boost so standing away works clearly
-            ff = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    str(raw_wav),
-                    "-af",
-                    "highpass=f=80,dynaudnorm=f=150:g=15:p=0.9",
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-ac",
-                    str(CHANNELS),
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav_path),
-                ],
-                capture_output=True,
-                check=False,
-            )
-            if ff.returncode != 0 or not wav_path.is_file():
-                wav_path = raw_wav
-        else:
-            wav_path = raw_wav
-
-        cmd = [
-            whisper_cli,
-            "-m",
-            str(model_path),
-            "-f",
-            str(wav_path),
-            "-l",
-            lang,
-            "-nt",
-            "-np",
-            "-t",
-            str(threads),
-        ]
-        if prompt:
-            cmd.extend(["--prompt", prompt])
-
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            err = (res.stderr or "").strip()
-            raise RuntimeError(f"whisper-cli failed (exit {res.returncode}): {err}")
-
-        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        cleaned = [
-            ln
-            for ln in lines
-            if ln.lower() not in ("[blank_audio]", "(blank audio)", "[silence]", "[no speech]")
-        ]
-        return " ".join(cleaned).strip()
-
-
 def record_audio(
     silence_seconds: float,
     threshold: float,
@@ -285,17 +426,13 @@ def record_audio(
     show_ui: bool,
     live: bool,
     stream_partials: bool,
-    whisper_cli: str,
+    whisper_cli: Optional[str],
     model_path: Path,
     lang: str,
     threads: int,
     prompt: str,
+    use_server: bool,
 ) -> Tuple[bytes, bool]:
-    """
-    Record 16kHz mono PCM until silence_seconds of silence after speech,
-    Enter/Space (interactive TTY), SIGUSR1 (external stop button), EOF (test_file),
-    or max_duration. Optionally streams live partial transcripts while speaking.
-    """
     cmd = build_ffmpeg_cmd(device=device, test_file=test_file)
     proc = subprocess.Popen(
         cmd,
@@ -332,6 +469,7 @@ def record_audio(
     partial_running = False
     last_partial_time = 0.0
     last_partial_chunk_count = 0
+    partial_interval = 0.65 if use_server else 1.4
     partial_thread: Optional[threading.Thread] = None
 
     def run_partial(snapshot: bytes) -> None:
@@ -344,7 +482,7 @@ def record_audio(
                 lang=lang,
                 threads=max(2, threads // 2),
                 prompt=prompt,
-                boost_audio=True,
+                use_server=use_server,
             )
             if txt:
                 with partial_lock:
@@ -416,12 +554,10 @@ def record_audio(
                     bars_history.append(rms_to_bar(rms))
                     bars_history = bars_history[-6:]
 
-                    # Calibrate ambient noise floor on first 0.4s for better far-field detection
                     if not explicit_threshold and not test_file and len(ambient_samples) < 4:
                         ambient_samples.append(rms)
                         if len(ambient_samples) == 4:
                             ambient = sum(ambient_samples) / len(ambient_samples)
-                            # Sensitive enough for standing across the room, but above room noise
                             effective_threshold = max(0.0045, min(threshold, ambient * 2.2))
 
                     if rms >= effective_threshold:
@@ -430,15 +566,15 @@ def record_audio(
                     elif heard_speech:
                         silent_chunks += 1
 
-                    # Kick off live partial transcription every ~1.2s while speaking
+                    # Trigger fast live partial transcription while speaking
                     now = time.monotonic()
                     if (
                         live
                         and not test_file
                         and heard_speech
-                        and total_chunks >= 8
-                        and (now - last_partial_time) >= 1.2
-                        and (total_chunks - last_partial_chunk_count) >= 6
+                        and total_chunks >= 6
+                        and (now - last_partial_time) >= partial_interval
+                        and (total_chunks - last_partial_chunk_count) >= 4
                     ):
                         with partial_lock:
                             can_run = not partial_running
@@ -453,7 +589,6 @@ def record_audio(
                             )
                             partial_thread.start()
 
-                    # Render sleek 1-line UI (including live partial words if available)
                     dot = RED_BRIGHT if (total_chunks // 3) % 2 == 0 else RED_DIM
                     wave_str = "".join(bars_history)
                     with partial_lock:
@@ -519,7 +654,7 @@ def record_audio(
     if not heard_speech and not test_file:
         return b"", cancelled
 
-    # Trim trailing dead silence (keep 0.4s tail so final consonant isn't clipped)
+    # Trim trailing dead silence (keep 0.4s tail)
     if heard_speech and silent_chunks > 4:
         trim = silent_chunks - 4
         if trim < len(chunks):
@@ -530,7 +665,7 @@ def record_audio(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Minimal local voice-to-terminal listener & live Whisper transcriber."
+        description="Fast local voice-to-terminal listener & live Whisper transcriber."
     )
     parser.add_argument(
         "--silence",
@@ -542,7 +677,7 @@ def parse_args() -> argparse.Namespace:
         "--threshold",
         type=float,
         default=None,
-        help="Manual RMS speech threshold 0.0-1.0 (default: auto-calibrated for far-field)",
+        help="Manual RMS speech threshold 0.0-1.0 (default: auto-calibrated)",
     )
     parser.add_argument(
         "--max-wait",
@@ -569,7 +704,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--prompt",
         default=DEFAULT_PROMPT,
-        help="Initial vocabulary hint for Whisper (coding/AI terms)",
+        help="Initial vocabulary hint for Whisper",
     )
     parser.add_argument(
         "--device",
@@ -580,12 +715,17 @@ def parse_args() -> argparse.Namespace:
         "--threads",
         type=int,
         default=min(8, os.cpu_count() or 4),
-        help="CPU threads for whisper-cli (default: up to 8)",
+        help="CPU threads for Whisper (default: up to 8)",
     )
     parser.add_argument(
         "--no-live",
         action="store_true",
         help="Disable live partial transcription while speaking",
+    )
+    parser.add_argument(
+        "--no-server",
+        action="store_true",
+        help="Force one-shot whisper-cli instead of warm whisper-server",
     )
     parser.add_argument(
         "--stream-partials",
@@ -600,7 +740,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--test-file",
         default=None,
-        help="Transcribe a local audio file through the same pipeline (for testing)",
+        help="Transcribe a local audio file through the same pipeline",
     )
     return parser.parse_args()
 
@@ -616,15 +756,19 @@ def main() -> int:
         return 2
 
     whisper_cli = find_whisper_cli()
-    if not whisper_cli:
-        sys.stderr.write("voice-terminal: whisper-cli not found. Run setup.sh first.\n")
-        return 2
-
     model_path = find_model(args.model)
     if not model_path:
         sys.stderr.write(
             "voice-terminal: no Whisper GGML model found. Run setup.sh or set VOICE_TERMINAL_MODEL.\n"
         )
+        return 2
+
+    use_server = False
+    if not args.no_server:
+        use_server = ensure_whisper_server(model_path=model_path, threads=args.threads)
+
+    if not use_server and not whisper_cli:
+        sys.stderr.write("voice-terminal: neither whisper-server nor whisper-cli found.\n")
         return 2
 
     pcm_bytes, cancelled = record_audio(
@@ -643,6 +787,7 @@ def main() -> int:
         lang=args.lang,
         threads=args.threads,
         prompt=args.prompt,
+        use_server=use_server,
     )
 
     if cancelled:
@@ -662,7 +807,7 @@ def main() -> int:
             lang=args.lang,
             threads=args.threads,
             prompt=args.prompt,
-            boost_audio=True,
+            use_server=use_server,
         )
     except Exception as exc:
         render_ui(f" {RED_BRIGHT}✕ Error:{RESET} {exc}\n", show_ui)
