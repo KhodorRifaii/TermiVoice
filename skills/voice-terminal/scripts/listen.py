@@ -264,7 +264,7 @@ def record_audio(
 
             if interactive_tty and sys.stdin.fileno() in ready:
                 ch = os.read(sys.stdin.fileno(), 1)
-                if ch in (b"\r", b"\n"):
+                if ch in (b"\r", b"\n", b" "):
                     stop_requested = True
                     break
                 if ch in (b"\x03", b"\x1b"):  # Ctrl+C or Esc
@@ -299,11 +299,11 @@ def record_audio(
                     wave_str = "".join(bars_history)
                     if heard_speech and silent_chunks >= 10:
                         rem = max(0.0, silence_seconds - (silent_chunks * CHUNK_SECONDS))
-                        hint = f"{DIM}stopping in {rem:.0f}s · Enter to send{RESET}"
+                        hint = f"{DIM}stopping in {rem:.0f}s · Enter/Space to stop{RESET}"
                     else:
                         stop_hint = f"{silence_seconds:g}s silence"
                         if interactive_tty:
-                            stop_hint += " · Enter to stop"
+                            stop_hint += " · Enter/Space to stop"
                         hint = f"{DIM}Listening… ({stop_hint}){RESET}"
 
                     render_ui(f"{dot}●{RESET} 🎙  {CYAN}{wave_str}{RESET}  {hint}", show_ui)

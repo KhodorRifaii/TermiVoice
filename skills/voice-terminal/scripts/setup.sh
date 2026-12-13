@@ -135,8 +135,9 @@ if [ "$INSTALL_BAR" -eq 1 ]; then
 
 $MARKER_START
 set -g status-interval 1
-set -ga status-right " #($BAR_SCRIPT) "
-bind-key -n C-g display-popup -E -w 62 -h 5 "bash '$TMUX_TALK' '#{pane_id}'"
+set -g status-right-length 40
+set -g status-right " #($BAR_SCRIPT) Ctrl+G │ %H:%M "
+bind-key -n C-g display-popup -E -w 66 -h 5 "bash '$TMUX_TALK' '#{pane_id}'"
 $MARKER_END
 EOF
     echo "✓ tmux bar:    added 🎙 icon + Ctrl+G popup hotkey to $TMUX_CONF"
