@@ -136,6 +136,8 @@ def ensure_whisper_server(model_path: Path, threads: int) -> bool:
                 str(SERVER_PORT),
                 "-t",
                 str(threads),
+                "-l",
+                "auto",
                 "-fa",
                 "-sns",
                 "-nth",
@@ -252,6 +254,8 @@ def transcribe_via_server(wav_bytes: bytes, lang: str, prompt: str) -> Optional[
 
     add_field("response_format", "json")
     add_field("temperature", "0.0")
+    add_field("temperature_inc", "0.0")
+    add_field("no_context", "true")
     add_field("language", lang)
     if prompt:
         add_field("prompt", prompt)
@@ -458,6 +462,8 @@ def record_audio(
     ambient_samples: List[float] = []
     effective_threshold = threshold
     heard_speech = False
+    first_speech_idx: Optional[int] = None
+    last_speech_idx: int = 0
     silent_chunks = 0
     total_chunks = 0
     cancelled = False
@@ -561,12 +567,15 @@ def record_audio(
                             effective_threshold = max(0.0045, min(threshold, ambient * 2.2))
 
                     if rms >= effective_threshold:
+                        if not heard_speech:
+                            first_speech_idx = max(0, len(chunks) - 4)
                         heard_speech = True
+                        last_speech_idx = len(chunks)
                         silent_chunks = 0
                     elif heard_speech:
                         silent_chunks += 1
 
-                    # Trigger fast live partial transcription while speaking
+                    # Trigger fast live partial transcription while speaking (speech slice only!)
                     now = time.monotonic()
                     if (
                         live
@@ -583,7 +592,9 @@ def record_audio(
                         if can_run:
                             last_partial_time = now
                             last_partial_chunk_count = total_chunks
-                            snapshot = b"".join(chunks)
+                            start_i = first_speech_idx or 0
+                            end_i = min(len(chunks), last_speech_idx + 4)
+                            snapshot = b"".join(chunks[start_i:end_i])
                             partial_thread = threading.Thread(
                                 target=run_partial, args=(snapshot,), daemon=True
                             )
@@ -654,11 +665,10 @@ def record_audio(
     if not heard_speech and not test_file:
         return b"", cancelled
 
-    # Trim trailing dead silence (keep 0.4s tail)
-    if heard_speech and silent_chunks > 4:
-        trim = silent_chunks - 4
-        if trim < len(chunks):
-            chunks = chunks[:-trim]
+    # Trim both leading AND trailing dead room silence (huge accuracy + speed win!)
+    if heard_speech and first_speech_idx is not None:
+        end_i = min(len(chunks), last_speech_idx + 5)
+        chunks = chunks[first_speech_idx:end_i]
 
     return b"".join(chunks), cancelled
 

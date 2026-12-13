@@ -136,10 +136,12 @@ if [ "$INSTALL_BAR" -eq 1 ]; then
     cat >> "$TMUX_CONF" <<EOF
 
 $MARKER_START
+set -g mouse on
 set -g status-interval 1
 set -g status-right-length 40
 set -g status-right " #($BAR_SCRIPT) Ctrl+G │ %H:%M "
 bind-key -n C-g display-popup -E -b rounded -S "fg=#30363d" -s "bg=#161b22" -x 0 -y S -w 100% -h 3 "bash '$TMUX_TALK' '#{pane_id}'"
+bind-key -T root MouseDown1StatusRight display-popup -E -b rounded -S "fg=#30363d" -s "bg=#161b22" -x 0 -y S -w 100% -h 3 "bash '$TMUX_TALK' '#{pane_id}'"
 $MARKER_END
 EOF
     echo "✓ tmux bar:    added 🎙 icon + borderless 1-line Ctrl+G overlay to $TMUX_CONF"

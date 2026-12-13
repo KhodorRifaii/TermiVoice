@@ -266,19 +266,50 @@ struct VoiceBarView: View {
             }
             .frame(width: 18)
 
-            // Center text input / live preview
+            // Center text input / auto-scrolling live transcript preview
             VStack(alignment: .leading, spacing: 1) {
-                TextField(
-                    model.state == .listening
-                        ? "Listening… click stop or pause 5s"
-                        : (model.state == .transcribing ? "Transcribing…" : "Speak or type anything for your terminal…"),
-                    text: $model.text
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundColor(.white)
-                .onSubmit {
-                    model.sendToTerminal()
+                if model.state == .listening || model.state == .transcribing {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 0) {
+                                Text(
+                                    model.text.isEmpty
+                                        ? (model.state == .transcribing
+                                            ? "Transcribing…"
+                                            : "Listening… click stop or pause 5s")
+                                        : model.text
+                                )
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundColor(model.text.isEmpty ? Color.white.opacity(0.45) : .white)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                                Color.clear
+                                    .frame(width: 8, height: 1)
+                                    .id("liveEnd")
+                            }
+                        }
+                        .onChange(of: model.text) { _ in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("liveEnd", anchor: .trailing)
+                            }
+                        }
+                        .onAppear {
+                            proxy.scrollTo("liveEnd", anchor: .trailing)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField(
+                        "Speak or type anything for your terminal…",
+                        text: $model.text
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundColor(.white)
+                    .onSubmit {
+                        model.sendToTerminal()
+                    }
                 }
 
                 if !model.statusNote.isEmpty && model.state == .idle {
