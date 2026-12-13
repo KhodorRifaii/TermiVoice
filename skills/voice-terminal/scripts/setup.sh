@@ -133,6 +133,11 @@ if [ "$INSTALL_BAR" -eq 1 ]; then
   if [ -f "$TMUX_CONF" ] && grep -qF "$MARKER_START" "$TMUX_CONF"; then
     echo "✓ tmux bar:    already configured in $TMUX_CONF"
   else
+    if [ "$(uname -s)" = "Darwin" ]; then
+      BIND_CMD="run-shell -b \"bash '$TMUX_TALK' '#{pane_id}'\""
+    else
+      BIND_CMD="display-popup -E -b rounded -S \"fg=#30363d\" -s \"bg=#161b22\" -x 0 -y S -w 100% -h 3 \"bash '$TMUX_TALK' '#{pane_id}'\""
+    fi
     cat >> "$TMUX_CONF" <<EOF
 
 $MARKER_START
@@ -140,11 +145,11 @@ set -g mouse on
 set -g status-interval 1
 set -g status-right-length 40
 set -g status-right " #($BAR_SCRIPT) Ctrl+G │ %H:%M "
-bind-key -n C-g display-popup -E -b rounded -S "fg=#30363d" -s "bg=#161b22" -x 0 -y S -w 100% -h 3 "bash '$TMUX_TALK' '#{pane_id}'"
-bind-key -T root MouseDown1StatusRight display-popup -E -b rounded -S "fg=#30363d" -s "bg=#161b22" -x 0 -y S -w 100% -h 3 "bash '$TMUX_TALK' '#{pane_id}'"
+bind-key -n C-g $BIND_CMD
+bind-key -T root MouseDown1StatusRight $BIND_CMD
 $MARKER_END
 EOF
-    echo "✓ tmux bar:    added 🎙 icon + borderless 1-line Ctrl+G overlay to $TMUX_CONF"
+    echo "✓ tmux bar:    added 🎙 icon + Ctrl+G / click trigger to $TMUX_CONF"
   fi
 
   if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then

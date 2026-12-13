@@ -665,6 +665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: VoiceBarModel?
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandlerRef: EventHandlerRef?
+    private var toggleSignalSource: DispatchSourceSignal?
     private let listenScript: String
 
     init(listenScript: String) {
@@ -706,6 +707,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
         self.panel = panel
         registerGlobalCmdTHotKey()
+
+        // Instant toggle via SIGUSR2 (used by tmux Ctrl+G and clicking 🎙 in status bar)
+        signal(SIGUSR2, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+        src.setEventHandler { [weak self] in
+            self?.handleGlobalHotKey()
+        }
+        src.resume()
+        self.toggleSignalSource = src
     }
 
     private func registerGlobalCmdTHotKey() {
