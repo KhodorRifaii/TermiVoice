@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a problem with TermiVoice (mic, transcription, floating bar, tmux, Windows/macOS/Linux)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Windows
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Transcription Backend
+      options:
+        - macOS Hybrid (Apple Speech + Local Whisper)
+        - macOS Hybrid (Apple Speech + Groq)
+        - Local Whisper only (whisper-server / whisper-cli)
+        - Groq whisper-large-v3 (Windows / Cloud)
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal & AI Agent
+      placeholder: "e.g. macOS Terminal + tmux + Claude Code / Antigravity / Codex"
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly (and paste any error output, removing any API keys).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Run...\n2. Press...\n3. See error..."

@@ -70,6 +70,11 @@ Inside Claude Code, Antigravity, Codex, or any skills-compatible agent:
 | `--local-only` | off | Skip Groq API even if `GROQ_API_KEY` is set (macOS/Linux) |
 | `--no-ui` | off | Suppress ANSI UI on stderr (stdout still gets transcript) |
 
+## Feedback, Bugs & Community
+
+- **Found a bug or setup issue?** [Open an Issue](https://github.com/KhodorRifaii/TermiVoice/issues/new/choose) (pick your OS & backend so we can fix it fast).
+- **Questions, ideas, or sharing your setup?** [Post in GitHub Discussions](https://github.com/KhodorRifaii/TermiVoice/discussions).
+
 ## License
 
 MIT

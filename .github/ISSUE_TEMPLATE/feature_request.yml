@@ -1,0 +1,21 @@
+name: Feature Request
+description: Suggest an improvement, new language/dialect support, or terminal integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature or improvement and how it would help your workflow.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Target OS
+      options:
+        - All platforms
+        - macOS
+        - Linux
+        - Windows
