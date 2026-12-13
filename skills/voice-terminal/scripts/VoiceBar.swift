@@ -1,6 +1,23 @@
 import AppKit
 import SwiftUI
 
+final class LockedLineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = ""
+
+    func appendAndPopLines(_ str: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        pending += str
+        var lines: [String] = []
+        while let nl = pending.firstIndex(of: "\n") {
+            lines.append(String(pending[..<nl]))
+            pending = String(pending[pending.index(after: nl)...])
+        }
+        return lines
+    }
+}
+
 enum BarState: Equatable {
     case idle
     case listening
@@ -33,13 +50,14 @@ final class VoiceBarModel: ObservableObject {
     }
 
     private func startListening() {
-        statusNote = ""
+        statusNote = "Listening live…"
         state = .listening
         pulse = true
+        let baseText = self.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["python3", listenScript, "--silence", "5.0", "--no-ui"]
+        proc.arguments = ["python3", "-u", listenScript, "--silence", "5.0", "--stream-partials"]
 
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -51,12 +69,34 @@ final class VoiceBarModel: ObservableObject {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
+        // Stream live partial transcripts into the text field while speaking
+        let errHandle = errPipe.fileHandleForReading
+        let lineBuffer = LockedLineBuffer()
+        errHandle.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
+            let lines = lineBuffer.appendAndPopLines(str)
+
+            for line in lines {
+                if line.hasPrefix("PARTIAL:") {
+                    let partial = String(line.dropFirst("PARTIAL:".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !partial.isEmpty else { continue }
+                    DispatchQueue.main.async {
+                        guard let self, self.state == .listening else { return }
+                        self.text = baseText.isEmpty ? partial : baseText + " " + partial
+                    }
+                }
+            }
+        }
+
         self.process = proc
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try proc.run()
                 proc.waitUntilExit()
+                errHandle.readabilityHandler = nil
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
                 let transcript = String(data: outData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -69,19 +109,18 @@ final class VoiceBarModel: ObservableObject {
                     self.pulse = false
 
                     if code == 0, !transcript.isEmpty {
-                        if self.text.isEmpty {
-                            self.text = transcript
-                        } else {
-                            self.text += " " + transcript
-                        }
+                        self.text = baseText.isEmpty ? transcript : baseText + " " + transcript
                         self.statusNote = "Ready — press Enter to send"
                     } else if code == 130 {
+                        self.text = baseText
                         self.statusNote = "Cancelled"
                     } else {
+                        self.text = baseText
                         self.statusNote = "No speech detected"
                     }
                 }
             } catch {
+                errHandle.readabilityHandler = nil
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.process = nil
