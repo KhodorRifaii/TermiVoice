@@ -1,4 +1,4 @@
-# voice-terminal
+# Termivoice (`voice-terminal`)
 
 Talk directly to your AI coding agent inside the terminal — 100% local, free, private, and multilingual (English, Arabic, and 90+ languages via `whisper.cpp`).
 
@@ -22,7 +22,7 @@ Works with **Claude Code**, **Antigravity**, **Codex**, **Cursor**, and any agen
 ## Install
 
 ```bash
-npx skills add KhodorRifaii/voice-terminal
+npx skills add KhodorRifaii/Termivoice
 ```
 
 Then run the one-time local setup:
