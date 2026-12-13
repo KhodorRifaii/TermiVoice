@@ -42,11 +42,14 @@ CHUNK_SAMPLES = int(SAMPLE_RATE * CHUNK_SECONDS)
 CHUNK_BYTES = CHUNK_SAMPLES * SAMPLE_WIDTH
 
 LOCKFILE = Path(os.environ.get("VOICE_TERMINAL_LOCKFILE", "/tmp/voice-terminal.recording"))
+GROQ_KEY_FILE = Path.home() / ".config" / "termivoice" / "groq_key"
+GROQ_API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODEL = os.environ.get("VOICE_TERMINAL_GROQ_MODEL", "whisper-large-v3")
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = int(os.environ.get("VOICE_TERMINAL_PORT", "8178"))
 DEFAULT_PROMPT = os.environ.get(
     "VOICE_TERMINAL_PROMPT",
-    "GitHub, Claude, Codex, ChatGPT, Antigravity, Jarvis, TermiVoice, tmux, React, Python, TypeScript.",
+    "GitHub, Claude, Codex, ChatGPT, Antigravity, Jarvis, TermiVoice, tmux, React, Python, TypeScript. Mixed English and Arabic (Lebanese, Levantine, Gulf dialects).",
 )
 BARS = "▁▂▃▄▅▆▇█"
 
@@ -242,6 +245,68 @@ def clean_transcript(raw: str) -> str:
     return text.strip()
 
 
+def get_groq_api_key() -> Optional[str]:
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if key:
+        return key
+    if GROQ_KEY_FILE.is_file():
+        try:
+            key = GROQ_KEY_FILE.read_text(encoding="utf-8").strip()
+            if key:
+                return key
+        except OSError:
+            pass
+    return None
+
+
+def transcribe_via_groq(wav_bytes: bytes, lang: str, prompt: str) -> Optional[str]:
+    api_key = get_groq_api_key()
+    if not api_key:
+        return None
+
+    boundary = f"----TermiVoiceGroq{uuid.uuid4().hex}"
+    body = bytearray()
+
+    def add_field(name: str, value: str) -> None:
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.extend(value.encode("utf-8"))
+        body.extend(b"\r\n")
+
+    add_field("model", GROQ_MODEL)
+    add_field("response_format", "json")
+    add_field("temperature", "0")
+    if lang and lang != "auto":
+        add_field("language", lang)
+    if prompt:
+        add_field("prompt", prompt)
+
+    body.extend(f"--{boundary}\r\n".encode())
+    body.extend(
+        b'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        b"Content-Type: audio/wav\r\n\r\n"
+    )
+    body.extend(wav_bytes)
+    body.extend(f"\r\n--{boundary}--\r\n".encode())
+
+    req = urllib.request.Request(
+        GROQ_API_URL,
+        data=bytes(body),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "TermiVoice/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return clean_transcript(payload.get("text", ""))
+    except Exception:
+        return None
+
+
 def transcribe_via_server(wav_bytes: bytes, lang: str, prompt: str) -> Optional[str]:
     boundary = f"----TermiVoice{uuid.uuid4().hex}"
     body = bytearray()
@@ -285,22 +350,52 @@ def transcribe_via_server(wav_bytes: bytes, lang: str, prompt: str) -> Optional[
 def transcribe_pcm(
     pcm_bytes: bytes,
     whisper_cli: Optional[str],
-    model_path: Path,
+    model_path: Optional[Path],
     lang: str,
     threads: int,
     prompt: str = "",
     use_server: bool = True,
+    use_groq: bool = True,
 ) -> str:
     norm_pcm = normalize_pcm(pcm_bytes)
     wav_bytes = pcm_to_wav_bytes(norm_pcm)
+    return transcribe_wav_bytes(
+        wav_bytes=wav_bytes,
+        whisper_cli=whisper_cli,
+        model_path=model_path,
+        lang=lang,
+        threads=threads,
+        prompt=prompt,
+        use_server=use_server,
+        use_groq=use_groq,
+    )
 
+
+def transcribe_wav_bytes(
+    wav_bytes: bytes,
+    whisper_cli: Optional[str],
+    model_path: Optional[Path],
+    lang: str,
+    threads: int,
+    prompt: str = "",
+    use_server: bool = True,
+    use_groq: bool = True,
+) -> str:
+    # 1. Groq full whisper-large-v3 (fastest & best for mixed languages/dialects when key is set)
+    if use_groq:
+        txt = transcribe_via_groq(wav_bytes=wav_bytes, lang=lang, prompt=prompt)
+        if txt is not None:
+            return txt
+
+    # 2. Warm local whisper-server (resident in RAM)
     if use_server and server_is_up():
         txt = transcribe_via_server(wav_bytes=wav_bytes, lang=lang, prompt=prompt)
         if txt is not None:
             return txt
 
-    if not whisper_cli:
-        raise RuntimeError("Neither whisper-server nor whisper-cli is available.")
+    # 3. Local whisper-cli fallback
+    if not whisper_cli or not model_path:
+        raise RuntimeError("No transcription backend available (Groq key or local whisper-server/whisper-cli).")
 
     with tempfile.TemporaryDirectory(prefix="voice-terminal-") as tmp:
         wav_path = Path(tmp) / "input.wav"
@@ -431,7 +526,7 @@ def record_audio(
     live: bool,
     stream_partials: bool,
     whisper_cli: Optional[str],
-    model_path: Path,
+    model_path: Optional[Path],
     lang: str,
     threads: int,
     prompt: str,
@@ -489,6 +584,7 @@ def record_audio(
                 threads=max(2, threads // 2),
                 prompt=prompt,
                 use_server=use_server,
+                use_groq=False,
             )
             if txt:
                 with partial_lock:
@@ -752,33 +848,74 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Transcribe a local audio file through the same pipeline",
     )
+    parser.add_argument(
+        "--transcribe-wav",
+        default=None,
+        help="Directly transcribe an existing WAV file (Groq whisper-large-v3 -> local Whisper fallback)",
+    )
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Disable Groq cloud API even if GROQ_API_KEY is set",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     show_ui = (not args.no_ui) and (not args.stream_partials)
+    use_groq = not args.local_only
     explicit_threshold = args.threshold is not None
     base_threshold = args.threshold if explicit_threshold else float(os.environ.get("VOICE_TERMINAL_THRESHOLD", "0.010"))
+
+    whisper_cli = find_whisper_cli()
+    model_path = find_model(args.model)
+
+    # Fast path for VoiceBar.swift hybrid polish: directly transcribe Apple-denoised WAV
+    if args.transcribe_wav:
+        wav_file = Path(args.transcribe_wav)
+        if not wav_file.is_file():
+            sys.stderr.write(f"voice-terminal: WAV file not found: {wav_file}\n")
+            return 2
+        use_server = False
+        if not args.no_server and model_path and not (use_groq and get_groq_api_key()):
+            use_server = ensure_whisper_server(model_path=model_path, threads=args.threads)
+        try:
+            transcript = transcribe_wav_bytes(
+                wav_bytes=wav_file.read_bytes(),
+                whisper_cli=whisper_cli,
+                model_path=model_path,
+                lang=args.lang,
+                threads=args.threads,
+                prompt=args.prompt,
+                use_server=use_server,
+                use_groq=use_groq,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"voice-terminal: {exc}\n")
+            return 1
+        if transcript:
+            sys.stdout.write(transcript + "\n")
+            sys.stdout.flush()
+            return 0
+        return 1
 
     if not shutil.which("ffmpeg"):
         sys.stderr.write("voice-terminal: ffmpeg not found. Run setup.sh first.\n")
         return 2
 
-    whisper_cli = find_whisper_cli()
-    model_path = find_model(args.model)
-    if not model_path:
+    if not model_path and not (use_groq and get_groq_api_key()):
         sys.stderr.write(
-            "voice-terminal: no Whisper GGML model found. Run setup.sh or set VOICE_TERMINAL_MODEL.\n"
+            "voice-terminal: no Whisper GGML model found and no GROQ_API_KEY set. Run setup.sh first.\n"
         )
         return 2
 
     use_server = False
-    if not args.no_server:
+    if not args.no_server and model_path:
         use_server = ensure_whisper_server(model_path=model_path, threads=args.threads)
 
-    if not use_server and not whisper_cli:
-        sys.stderr.write("voice-terminal: neither whisper-server nor whisper-cli found.\n")
+    if not use_server and not whisper_cli and not (use_groq and get_groq_api_key()):
+        sys.stderr.write("voice-terminal: neither Groq API nor local Whisper is available.\n")
         return 2
 
     pcm_bytes, cancelled = record_audio(
@@ -818,6 +955,7 @@ def main() -> int:
             threads=args.threads,
             prompt=args.prompt,
             use_server=use_server,
+            use_groq=use_groq,
         )
     except Exception as exc:
         render_ui(f" {RED_BRIGHT}✕ Error:{RESET} {exc}\n", show_ui)

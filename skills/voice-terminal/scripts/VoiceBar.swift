@@ -6,6 +6,7 @@ import SwiftUI
 enum BarState: Equatable {
     case idle
     case listening
+    case polishing
 }
 
 enum DictationLocale: String, CaseIterable {
@@ -30,6 +31,82 @@ private let contextualTechTerms: [String] = [
     "Swift", "API", "PR", "commit", "push", "pull", "branch", "merge",
 ]
 
+/// Thread-safe audio writer that records AVAudioEngine's hardware Voice-Processed
+/// mic buffers directly to a 16 kHz mono 16-bit PCM WAV file for Groq / local Whisper polish.
+final class DenoisedWavRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var file: AVAudioFile?
+    private var converter: AVAudioConverter?
+    private let targetFormat: AVAudioFormat
+    let fileURL: URL
+
+    init?(inputFormat: AVAudioFormat) {
+        guard let fmt = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ) else {
+            return nil
+        }
+        self.targetFormat = fmt
+        self.fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termivoice-\(UUID().uuidString).wav")
+
+        guard let conv = AVAudioConverter(from: inputFormat, to: fmt) else {
+            return nil
+        }
+        self.converter = conv
+
+        do {
+            self.file = try AVAudioFile(
+                forWriting: fileURL,
+                settings: fmt.settings,
+                commonFormat: .pcmFormatInt16,
+                interleaved: true
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let file, let converter else { return }
+
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let outFrames = AVAudioFrameCount(max(1, Double(buffer.frameLength) * ratio + 64))
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else {
+            return
+        }
+
+        var error: NSError?
+        var consumed = false
+        let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        let status = converter.convert(to: outBuf, error: &error, withInputFrom: inputBlock)
+        if status != .error && outBuf.frameLength > 0 {
+            try? file.write(from: outBuf)
+        }
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        file = nil
+        converter = nil
+    }
+}
+
 @MainActor
 final class VoiceBarModel: ObservableObject {
     @Published var text: String = ""
@@ -42,16 +119,19 @@ final class VoiceBarModel: ObservableObject {
         }
     }
 
+    private let listenScript: String
     private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var wavRecorder: DenoisedWavRecorder?
     private var silenceTimer: Timer?
     private var baseText: String = ""
     private var heardSpeech: Bool = false
     private var lastActivityTime: Date = Date()
     private let silenceLimit: TimeInterval = 5.0
 
-    init() {
+    init(listenScript: String) {
+        self.listenScript = listenScript
         let saved = UserDefaults.standard.string(forKey: "TermiVoiceLocale") ?? "en-US"
         self.locale = DictationLocale(rawValue: saved) ?? .en
     }
@@ -59,10 +139,10 @@ final class VoiceBarModel: ObservableObject {
     func toggleLocale() {
         let wasListening = (state == .listening)
         if wasListening {
-            stopListening(reason: nil)
+            stopAndPolish(runPolish: false, reason: nil)
         }
         locale = locale.next
-        statusNote = "Language: \(locale.shortLabel)"
+        statusNote = "Live preview: \(locale.shortLabel) · Final: Mixed EN/AR"
         if wasListening {
             startListening()
         }
@@ -73,7 +153,9 @@ final class VoiceBarModel: ObservableObject {
         case .idle:
             requestPermissionAndStart()
         case .listening:
-            stopListening(reason: "Ready — press Enter to send")
+            stopAndPolish(runPolish: true, reason: nil)
+        case .polishing:
+            break
         }
     }
 
@@ -84,8 +166,8 @@ final class VoiceBarModel: ObservableObject {
             startListening()
         case .notDetermined:
             statusNote = "Allow Speech Recognition…"
-            SFSpeechRecognizer.requestAuthorization { status in
-                DispatchQueue.main.async { [weak self] in
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                DispatchQueue.main.async {
                     guard let self else { return }
                     if status == .authorized {
                         self.startListening()
@@ -102,7 +184,7 @@ final class VoiceBarModel: ObservableObject {
     }
 
     private func startListening() {
-        stopListening(reason: nil)
+        stopAndPolish(runPolish: false, reason: nil)
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale.rawValue)),
               recognizer.isAvailable
@@ -114,8 +196,11 @@ final class VoiceBarModel: ObservableObject {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
 
-        // Activate MacBook hardware Voice Processing (beamforming + noise cancellation + AGC)
+        // Activate MacBook Pro hardware Voice Processing (beamforming + noise cancellation + AGC)
         try? inputNode.setVoiceProcessingEnabled(true)
+
+        let recordingFormat = inputNode.outputFormat(forBus: 0)
+        let recorder = DenoisedWavRecorder(inputFormat: recordingFormat)
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -125,10 +210,10 @@ final class VoiceBarModel: ObservableObject {
             request.requiresOnDeviceRecognition = true
         }
 
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
             request.append(buffer)
+            recorder?.append(buffer)
         }
 
         engine.prepare()
@@ -136,25 +221,27 @@ final class VoiceBarModel: ObservableObject {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
+            recorder?.close()
             statusNote = "Mic error: \(error.localizedDescription)"
             return
         }
 
         self.audioEngine = engine
         self.recognitionRequest = request
+        self.wavRecorder = recorder
         self.baseText = self.text.trimmingCharacters(in: .whitespacesAndNewlines)
         self.heardSpeech = false
         self.lastActivityTime = Date()
         self.state = .listening
         self.pulse = true
-        self.statusNote = "Listening (\(locale.shortLabel))…"
+        self.statusNote = "Listening (Mixed EN/AR)…"
 
-        self.recognitionTask = recognizer.recognitionTask(with: request) { result, error in
+        self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let bestText = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
             let hasError = (error != nil)
 
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self, self.state == .listening else { return }
 
                 if let spoken = bestText, !spoken.isEmpty {
@@ -167,11 +254,11 @@ final class VoiceBarModel: ObservableObject {
                 }
 
                 if isFinal {
-                    self.stopListening(reason: "Ready — press Enter to send")
+                    self.stopAndPolish(runPolish: true, reason: nil)
                 } else if hasError && !self.heardSpeech {
-                    self.stopListening(reason: "No speech detected")
+                    self.stopAndPolish(runPolish: true, reason: nil)
                 } else if hasError {
-                    self.stopListening(reason: "Ready — press Enter to send")
+                    self.stopAndPolish(runPolish: true, reason: nil)
                 }
             }
         }
@@ -182,15 +269,15 @@ final class VoiceBarModel: ObservableObject {
                 guard let self, self.state == .listening else { return }
                 let elapsed = Date().timeIntervalSince(self.lastActivityTime)
                 if self.heardSpeech && elapsed >= self.silenceLimit {
-                    self.stopListening(reason: "Ready — press Enter to send")
+                    self.stopAndPolish(runPolish: true, reason: nil)
                 } else if !self.heardSpeech && elapsed >= 15.0 {
-                    self.stopListening(reason: "No speech detected")
+                    self.stopAndPolish(runPolish: false, reason: "No speech detected")
                 }
             }
         }
     }
 
-    func stopListening(reason: String?) {
+    func stopAndPolish(runPolish: Bool, reason: String?) {
         silenceTimer?.invalidate()
         silenceTimer = nil
 
@@ -201,19 +288,54 @@ final class VoiceBarModel: ObservableObject {
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
 
+        let recordedURL = wavRecorder?.fileURL
+        wavRecorder?.close()
+
         audioEngine = nil
         recognitionRequest = nil
         recognitionTask = nil
-        state = .idle
+        wavRecorder = nil
         pulse = false
-        if let reason {
-            statusNote = reason
+
+        guard runPolish, let wavURL = recordedURL, FileManager.default.fileExists(atPath: wavURL.path) else {
+            if let wavURL = recordedURL {
+                try? FileManager.default.removeItem(at: wavURL)
+            }
+            state = .idle
+            if let reason { statusNote = reason }
+            return
+        }
+
+        // Run multilingual/dialect polish pass (Groq whisper-large-v3 if key set -> local Whisper fallback)
+        state = .polishing
+        statusNote = "Polishing mixed languages & dialects…"
+        let scriptPath = self.listenScript
+        let savedBase = self.baseText
+        let fallbackLive = self.text
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let polished = Self.runHybridTranscribe(scriptPath: scriptPath, wavPath: wavURL.path)
+            try? FileManager.default.removeItem(at: wavURL)
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.state = .idle
+                if let finalSpoken = polished, !finalSpoken.isEmpty {
+                    self.text = savedBase.isEmpty ? finalSpoken : savedBase + " " + finalSpoken
+                    self.statusNote = "Ready — press Enter to send"
+                } else if !fallbackLive.isEmpty {
+                    self.text = fallbackLive
+                    self.statusNote = "Ready — press Enter to send"
+                } else {
+                    self.statusNote = "No speech detected"
+                }
+            }
         }
     }
 
     func sendToTerminal() {
         if state == .listening {
-            stopListening(reason: nil)
+            stopAndPolish(runPolish: false, reason: nil)
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -269,6 +391,27 @@ final class VoiceBarModel: ObservableObject {
         return nil
     }
 
+    private nonisolated static func runHybridTranscribe(scriptPath: String, wavPath: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["python3", scriptPath, "--transcribe-wav", wavPath, "--lang", "auto"]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        p.environment = env
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return nil
+        }
+    }
+
     @discardableResult
     private nonisolated static func runCommandSync(_ path: String, args: [String]) -> Int32 {
         let p = Process()
@@ -312,29 +455,36 @@ struct VoiceBarView: View {
         HStack(spacing: 11) {
             // Left status badge
             Group {
-                if model.state == .listening {
+                switch model.state {
+                case .idle:
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Color(red: 0.48, green: 0.68, blue: 1.0))
+                case .listening:
                     Circle()
                         .fill(Color(red: 1.0, green: 0.37, blue: 0.34))
                         .frame(width: 9, height: 9)
                         .scaleEffect(model.pulse ? 1.25 : 0.85)
                         .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true), value: model.pulse)
-                } else {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(Color(red: 0.48, green: 0.68, blue: 1.0))
+                case .polishing:
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
                 }
             }
             .frame(width: 18)
 
             // Center text input / instant auto-scrolling live transcript
             VStack(alignment: .leading, spacing: 1) {
-                if model.state == .listening {
+                if model.state == .listening || model.state == .polishing {
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 0) {
                                 Text(
                                     model.text.isEmpty
-                                        ? "Listening… click stop or pause 5s"
+                                        ? (model.state == .polishing
+                                            ? "Polishing mixed languages…"
+                                            : "Listening… click stop or pause 5s")
                                         : model.text
                                 )
                                 .font(.system(size: 14, weight: .regular))
@@ -359,7 +509,7 @@ struct VoiceBarView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     TextField(
-                        "Speak or type anything for your terminal…",
+                        "Speak (EN / AR / mixed) or type for your terminal…",
                         text: $model.text
                     )
                     .textFieldStyle(.plain)
@@ -370,14 +520,14 @@ struct VoiceBarView: View {
                     }
                 }
 
-                if !model.statusNote.isEmpty && model.state == .idle {
+                if !model.statusNote.isEmpty && model.state != .listening {
                     Text(model.statusNote)
                         .font(.system(size: 10.5, weight: .regular))
                         .foregroundColor(Color.white.opacity(0.45))
                 }
             }
 
-            // Compact language switcher (EN / AR)
+            // Compact live-preview language toggle (EN / AR) — final pass is always auto mixed!
             Button(action: { model.toggleLocale() }) {
                 Text(model.locale.shortLabel)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -390,7 +540,7 @@ struct VoiceBarView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help("Switch dictation language (EN / AR)")
+            .help("Live preview language (final pass auto-detects mixed EN/AR & dialects)")
 
             // Right mic / stop button
             Button(action: { model.toggleMic() }) {
@@ -412,20 +562,21 @@ struct VoiceBarView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(model.state == .listening ? "Stop dictating" : "Start live voice dictation")
+            .disabled(model.state == .polishing)
+            .help(model.state == .listening ? "Stop & polish now" : "Start live voice dictation")
 
             // Send button
             Button(action: { model.sendToTerminal() }) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 24))
                     .foregroundColor(
-                        model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.state == .polishing
                             ? Color.white.opacity(0.22)
                             : Color.white.opacity(0.92)
                     )
             }
             .buttonStyle(.plain)
-            .disabled(model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.state == .polishing)
             .help("Send to active terminal")
 
             // Subtle close button
@@ -461,9 +612,14 @@ final class FloatingPanel: NSPanel {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: FloatingPanel?
+    private let listenScript: String
+
+    init(listenScript: String) {
+        self.listenScript = listenScript
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let model = VoiceBarModel()
+        let model = VoiceBarModel(listenScript: listenScript)
         let view = VoiceBarView(model: model) {
             NSApp.terminate(nil)
         }
@@ -495,9 +651,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 MainActor.assumeIsolated {
+    let defaultScript = NSHomeDirectory() + "/.agents/skills/voice-terminal/scripts/listen.py"
+    let scriptArg = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : defaultScript
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate = AppDelegate()
+    let delegate = AppDelegate(listenScript: scriptArg)
     app.delegate = delegate
     app.run()
 }

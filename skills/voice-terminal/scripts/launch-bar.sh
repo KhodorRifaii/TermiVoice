@@ -62,5 +62,5 @@ fi
 pkill -f "voice-terminal/voice-bar" 2>/dev/null || true
 pkill -f "TermiVoice.app/Contents/MacOS/TermiVoice" 2>/dev/null || true
 sleep 0.2
-open -n "$APP_DIR"
-echo "✓ TermiVoice.app launched."
+open -n "$APP_DIR" --args "$SCRIPT_DIR/listen.py"
+echo "✓ TermiVoice.app launched (Hybrid: Apple live + Groq/local Whisper mixed-language polish)."
